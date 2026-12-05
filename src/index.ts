@@ -1,42 +1,43 @@
 /**
- * OmniRoute provider for pi — configured through pi's own login flow.
+ * OmniRoute provider for pi — an API-key provider, configured from /login.
  *
- * There is no custom command: the provider registers an OAuth-style login method,
- * so it appears under `/login` as **OmniRoute**. Choosing it asks two things:
+ * The extension registers OmniRoute as a native pi provider with `auth.apiKey`,
+ * so it is listed under **Sign in with an API key** in `/login`. Selecting it
+ * asks two things:
  *
- *   1. the endpoint — the local gateway (http://localhost:20128) or any remote
- *      instance you type (host:port, http://…, https://…/v1);
+ *   1. where the gateway runs — the local one (http://localhost:20128) or a
+ *      remote instance you type (host:port, http://…, https://…/v1);
  *   2. your own API token (sk-…).
  *
- * Credentials are validated against GET /v1/models before anything is written,
- * then pi stores them in its own credential store and the discovered catalog is
- * persisted to models.json so the provider works offline and in headless runs.
+ * Both are validated against GET /v1/models before anything is written. The
+ * credential is stored by pi as any other API key; the endpoint is stored next
+ * to it so models resolve after a restart. The discovered catalog is persisted
+ * to models.json, so the provider also works offline and in headless runs.
  *
  * Files (under the pi agent dir, `~/.pi/agent` by default)
  * -------------------------------------------------------
- *   omniroute.json  { baseUrl }                          mode 0600
- *   auth.json       { omniroute: { type: "oauth", … } }  mode 0600 (pi's store)
- *   models.json     providers.omniroute                  catalog, never the token
+ *   omniroute.json  { baseUrl }                                    mode 0600
+ *   auth.json       { omniroute: { type: "api_key", key, env } }   mode 0600 (pi's store)
+ *   models.json     providers.omniroute                            catalog, never the token
  *
- * Endpoint precedence: --omniroute-base-url > OMNIROUTE_BASE_URL > omniroute.json
- * > http://localhost:20128. The login flow writes the chosen endpoint to
- * omniroute.json; flags and env stay available for CI and throwaway runs.
+ * Endpoint precedence: --omniroute-base-url > OMNIROUTE_BASE_URL > credential
+ * env > omniroute.json > http://localhost:20128.
  */
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { createProvider, openAICompletionsApi } from "@earendil-works/pi-ai/compat";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 const PROVIDER_ID = "omniroute";
 const PROVIDER_LABEL = "OmniRoute";
 const DEFAULT_BASE_URL = "http://localhost:20128";
 const FLAG_NAME = "omniroute-base-url";
+const BASE_URL_ENV_KEY = "OMNIROUTE_BASE_URL";
 const REQUEST_TIMEOUT_MS = 15_000;
-/** The token is a static API key, so the stored "session" never really expires. */
-const CREDENTIAL_TTL_MS = 10 * 365 * 24 * 60 * 60 * 1000;
 
-/** Conservative defaults for an OpenAI-compatible gateway that is not api.openai.com. */
-const PROVIDER_COMPAT = {
+/** Conservative compat for an OpenAI-compatible gateway that is not api.openai.com. */
+const MODEL_COMPAT = {
 	supportsStore: false,
 	supportsDeveloperRole: false,
 	maxTokensField: "max_tokens",
@@ -75,11 +76,8 @@ interface CatalogModel {
 
 interface StoredCredential {
 	type?: string;
-	/** api_key shape */
 	key?: string;
-	/** oauth shape */
-	access?: string;
-	baseUrl?: string;
+	env?: Record<string, string>;
 }
 
 // ─── Paths ───────────────────────────────────────────────────────────────────
@@ -88,17 +86,9 @@ function agentDir(): string {
 	return process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
 }
 
-function configPath(): string {
-	return join(agentDir(), "omniroute.json");
-}
-
-function authPath(): string {
-	return join(agentDir(), "auth.json");
-}
-
-function modelsJsonPath(): string {
-	return join(agentDir(), "models.json");
-}
+const configPath = () => join(agentDir(), "omniroute.json");
+const authPath = () => join(agentDir(), "auth.json");
+const modelsJsonPath = () => join(agentDir(), "models.json");
 
 // ─── File helpers ────────────────────────────────────────────────────────────
 
@@ -146,46 +136,26 @@ function serverRoot(baseUrl: string): string {
 	return baseUrl.replace(/\/v\d+$/i, "");
 }
 
-function storedBaseUrl(): string | undefined {
-	const config = readJson<{ baseUrl?: unknown }>(configPath());
-	if (typeof config?.baseUrl === "string" && config.baseUrl.trim()) return config.baseUrl;
-	const credential = readJson<Record<string, StoredCredential>>(authPath())?.[PROVIDER_ID];
-	if (typeof credential?.baseUrl === "string" && credential.baseUrl.trim()) return credential.baseUrl;
-	return undefined;
-}
-
-function resolveBaseUrl(getFlag: (name: string) => boolean | string | undefined): {
-	baseUrl: string;
-	source: "flag" | "environment" | "stored" | "default";
-} {
-	const flag = getFlag(FLAG_NAME);
-	if (typeof flag === "string" && flag.trim()) return { baseUrl: normalizeBaseUrl(flag), source: "flag" };
-	const env = process.env.OMNIROUTE_BASE_URL || process.env.OMNIROUTE_URL;
-	if (env?.trim()) return { baseUrl: normalizeBaseUrl(env), source: "environment" };
-	const stored = storedBaseUrl();
-	if (stored) return { baseUrl: normalizeBaseUrl(stored), source: "stored" };
-	return { baseUrl: normalizeBaseUrl(DEFAULT_BASE_URL), source: "default" };
-}
-
 function saveBaseUrl(baseUrl: string): void {
 	writeSecretJson(configPath(), { baseUrl });
 }
 
-// ─── Credentials ─────────────────────────────────────────────────────────────
-
-function storedToken(): string | undefined {
-	const credential = readJson<Record<string, StoredCredential>>(authPath())?.[PROVIDER_ID];
-	const raw = credential?.key ?? credential?.access;
-	return typeof raw === "string" && raw.trim() ? raw.trim() : undefined;
+function storedBaseUrl(): string | undefined {
+	const config = readJson<{ baseUrl?: unknown }>(configPath());
+	if (typeof config?.baseUrl === "string" && config.baseUrl.trim()) return config.baseUrl;
+	const env = readJson<Record<string, StoredCredential>>(authPath())?.[PROVIDER_ID]?.env;
+	const fromCredential = env?.[BASE_URL_ENV_KEY];
+	return typeof fromCredential === "string" && fromCredential.trim() ? fromCredential : undefined;
 }
 
-/** Token used outside the login flow (startup sync): credential store, then env. */
-function resolveToken(credential?: StoredCredential): string | undefined {
-	const fromCredential = credential?.type === "oauth" ? credential.access : credential?.key;
-	if (typeof fromCredential === "string" && fromCredential.trim()) return fromCredential.trim();
-	const env = process.env.OMNIROUTE_API_KEY;
-	if (env?.trim()) return env.trim();
-	return storedToken();
+function resolveBaseUrl(getFlag: (name: string) => boolean | string | undefined): string {
+	const flag = getFlag(FLAG_NAME);
+	if (typeof flag === "string" && flag.trim()) return normalizeBaseUrl(flag);
+	const env = process.env.OMNIROUTE_BASE_URL || process.env.OMNIROUTE_URL;
+	if (env?.trim()) return normalizeBaseUrl(env);
+	const stored = storedBaseUrl();
+	if (stored) return normalizeBaseUrl(stored);
+	return normalizeBaseUrl(DEFAULT_BASE_URL);
 }
 
 // ─── Gateway discovery ───────────────────────────────────────────────────────
@@ -249,18 +219,23 @@ async function fetchCatalog(baseUrl: string, token: string | undefined, signal?:
 	return remote.map(normalizeModel).filter((model): model is CatalogModel => model !== undefined);
 }
 
-// ─── Provider shape + persistence ────────────────────────────────────────────
+// ─── Model definitions + persistence ─────────────────────────────────────────
 
-function providerConfig(baseUrl: string, models: CatalogModel[]) {
-	return {
-		name: PROVIDER_LABEL,
-		baseUrl,
+/** pi model definitions for the gateway catalog. */
+function toModelDefinitions(baseUrl: string, models: CatalogModel[]) {
+	return models.map((model) => ({
+		type: "chat" as const,
 		api: "openai-completions" as const,
-		// pi resolves the token from the credential store and we send it as a bearer.
-		authHeader: true,
-		compat: PROVIDER_COMPAT,
-		models,
-	};
+		baseUrl,
+		id: model.id,
+		name: model.name,
+		reasoning: model.reasoning,
+		input: model.input,
+		cost: model.cost,
+		contextWindow: model.contextWindow,
+		maxTokens: model.maxTokens,
+		compat: MODEL_COMPAT,
+	}));
 }
 
 /** Persisted catalog: the token is deliberately never written here. */
@@ -273,7 +248,6 @@ function persistCatalog(baseUrl: string, models: CatalogModel[]): void {
 		baseUrl,
 		api: "openai-completions",
 		authHeader: true,
-		compat: PROVIDER_COMPAT,
 		models,
 	};
 	mkdirSync(dirname(path), { recursive: true });
@@ -286,6 +260,11 @@ function persistedCatalog(): CatalogModel[] {
 	return Array.isArray(models) ? models : [];
 }
 
+function storedToken(): string | undefined {
+	const key = readJson<Record<string, StoredCredential>>(authPath())?.[PROVIDER_ID]?.key;
+	return typeof key === "string" && key.trim() ? key.trim() : undefined;
+}
+
 // ─── Extension ───────────────────────────────────────────────────────────────
 
 export default function (pi: ExtensionAPI) {
@@ -295,109 +274,109 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	const getFlag = (name: string) => pi.getFlag(name);
-	const initial = resolveBaseUrl(getFlag);
 
-	/** Persist the catalog and refresh what pi shows, without needing a restart. */
-	function applyCatalog(baseUrl: string, models: CatalogModel[]): void {
-		persistCatalog(baseUrl, models);
-		pi.registerProvider(PROVIDER_ID, providerConfig(baseUrl, models));
+	function buildProvider(baseUrl: string, models: CatalogModel[]) {
+		return createProvider({
+			id: PROVIDER_ID,
+			name: PROVIDER_LABEL,
+			baseUrl,
+			auth: {
+				apiKey: {
+					name: `${PROVIDER_LABEL} API token`,
+					// This is the flow behind /login → "Sign in with an API key".
+					async login(interaction: any) {
+						interaction.notify?.({
+							type: "info",
+							message: `${PROVIDER_LABEL}: choose where the gateway runs`,
+						});
+
+						const choice = await interaction.prompt({
+							type: "select",
+							message: `${PROVIDER_LABEL} endpoint`,
+							options: [
+								{ id: "local", label: `Local gateway — ${serverRoot(baseUrl)}` },
+								{ id: "custom", label: "Remote / custom endpoint" },
+							],
+						});
+						if (choice === undefined) throw new Error("login cancelled");
+
+						let endpoint = baseUrl;
+						if (choice === "custom") {
+							const answer = await interaction.prompt({
+								type: "text",
+								message: "OmniRoute endpoint (host:port or full URL)",
+								placeholder: "10.0.0.5:20128",
+							});
+							try {
+								endpoint = normalizeBaseUrl(answer ?? "");
+							} catch {
+								throw new Error("invalid endpoint: use host:port or a full http(s) URL");
+							}
+						}
+
+						const token = (
+							await interaction.prompt({
+								type: "secret",
+								message: `API token for ${serverRoot(endpoint)}`,
+								placeholder: "sk-...",
+							})
+						)?.trim();
+						if (!token) throw new Error("a token is required");
+
+						interaction.notify?.({ type: "info", message: `${PROVIDER_LABEL}: checking ${serverRoot(endpoint)}` });
+						const models = await fetchCatalog(endpoint, token);
+
+						saveBaseUrl(endpoint);
+						persistCatalog(endpoint, models);
+						// Re-register so this session already sees the models and endpoint.
+						pi.registerProvider(buildProvider(endpoint, models));
+
+						return {
+							type: "api_key" as const,
+							key: token,
+							env: { [BASE_URL_ENV_KEY]: endpoint },
+						};
+					},
+					async resolve({ credential }: any) {
+						const key = credential?.key?.trim() || process.env.OMNIROUTE_API_KEY?.trim();
+						if (!key) return undefined;
+						const envEndpoint = credential?.env?.[BASE_URL_ENV_KEY];
+						const endpoint =
+							typeof envEndpoint === "string" && envEndpoint.trim()
+								? normalizeBaseUrl(envEndpoint)
+								: resolveBaseUrl(getFlag);
+						return {
+							auth: { apiKey: key, baseUrl: endpoint },
+							source: credential?.key ? "stored token" : "OMNIROUTE_API_KEY",
+						};
+					},
+				},
+			},
+			models: toModelDefinitions(baseUrl, models),
+			// Live discovery from the gateway during pi's catalog refresh.
+			async fetchModels(context: any) {
+				const endpoint = resolveBaseUrl(getFlag);
+				const stored = persistedCatalog();
+				if (!context.allowNetwork) return toModelDefinitions(endpoint, stored);
+
+				const token =
+					context.credential?.key?.trim() ||
+					process.env.OMNIROUTE_API_KEY?.trim() ||
+					storedToken();
+				if (!token) return toModelDefinitions(endpoint, stored);
+
+				try {
+					const models = await fetchCatalog(endpoint, token, context.signal);
+					persistCatalog(endpoint, models);
+					return toModelDefinitions(endpoint, models);
+				} catch {
+					// Unreachable or rejected: keep the previous catalog.
+					return toModelDefinitions(endpoint, stored);
+				}
+			},
+			api: openAICompletionsApi(),
+		});
 	}
 
-	pi.registerProvider(PROVIDER_ID, {
-		...providerConfig(initial.baseUrl, persistedCatalog()),
-		// This is what makes "OmniRoute" show up in /login.
-		oauth: {
-			name: PROVIDER_LABEL,
-			// Read by the interactive login UI to label the entry.
-			loginLabel: "Sign in with an API token",
-			async login(callbacks: any) {
-				callbacks.onProgress?.(`${PROVIDER_LABEL}: choose where the gateway runs`);
-
-				const choice = await callbacks.onSelect({
-					message: `${PROVIDER_LABEL} endpoint`,
-					options: [
-						{ id: "local", label: `Local gateway — ${serverRoot(initial.baseUrl)}` },
-						{ id: "custom", label: "Remote / custom endpoint" },
-					],
-				});
-				if (choice === undefined) throw new Error("login cancelled");
-
-				let baseUrl = initial.baseUrl;
-				if (choice === "custom") {
-					const answer = await callbacks.onPrompt({
-						message: "OmniRoute endpoint (host:port or full URL)",
-						placeholder: "10.0.0.5:20128",
-					});
-					try {
-						baseUrl = normalizeBaseUrl(answer ?? "");
-					} catch {
-						throw new Error("invalid endpoint: use host:port or a full http(s) URL");
-					}
-				}
-
-				const token = (
-					await callbacks.onPrompt({
-						message: `API token for ${serverRoot(baseUrl)}`,
-						placeholder: "sk-...",
-					})
-				)?.trim();
-				if (!token) throw new Error("a token is required");
-
-				callbacks.onProgress?.(`${PROVIDER_LABEL}: checking ${serverRoot(baseUrl)}`);
-				const models = await fetchCatalog(baseUrl, token);
-
-				saveBaseUrl(baseUrl);
-				applyCatalog(baseUrl, models);
-				callbacks.onProgress?.(`${PROVIDER_LABEL}: ${models.length} models`);
-
-				return {
-					refresh: token,
-					access: token,
-					expires: Date.now() + CREDENTIAL_TTL_MS,
-					baseUrl,
-				};
-			},
-			async refreshToken(credentials: any) {
-				// The token is a static API key: keep it and push the expiry out.
-				return { ...credentials, expires: Date.now() + CREDENTIAL_TTL_MS };
-			},
-			getApiKey(credentials: any) {
-				return typeof credentials?.access === "string" ? credentials.access : "";
-			},
-		},
-		async refreshModels(context: any) {
-			const { baseUrl } = resolveBaseUrl(getFlag);
-			const stored = persistedCatalog();
-
-			// Offline / cache-only phase: reuse what we already discovered.
-			if (!context.allowNetwork) return stored;
-
-			const token = resolveToken(context.credential);
-			if (!token) return stored;
-
-			try {
-				const models = await fetchCatalog(baseUrl, token, context.signal);
-				persistCatalog(baseUrl, models);
-				return models;
-			} catch {
-				// Unreachable or rejected: keep the previous catalog.
-				return stored;
-			}
-		},
-	});
-
-	// Keep the catalog fresh across restarts (silent, no prompts).
-	pi.on("session_start", async (_event: any, ctx: any) => {
-		if (ctx?.mode === "print" || ctx?.mode === "json") return;
-		const token = resolveToken();
-		if (!token) return;
-		const { baseUrl } = resolveBaseUrl(getFlag);
-		try {
-			const models = await fetchCatalog(baseUrl, token);
-			applyCatalog(baseUrl, models);
-			ctx?.ui?.setStatus?.(PROVIDER_ID, `${models.length} models`);
-		} catch {
-			ctx?.ui?.setStatus?.(PROVIDER_ID, "unreachable");
-		}
-	});
+	pi.registerProvider(buildProvider(resolveBaseUrl(getFlag), persistedCatalog()));
 }

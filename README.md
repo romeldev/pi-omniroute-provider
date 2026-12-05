@@ -1,11 +1,12 @@
 # pi-omniroute-provider
 
 OmniRoute provider for [pi](https://pi.dev), configured through **pi's own login flow**.
-No custom commands: the package adds `OmniRoute` to `/login`, and each developer
-enters their own endpoint and API token there.
+No custom commands: the package registers OmniRoute as an API-key provider, so it
+appears under **Sign in with an API key** in `/login`, and each developer enters
+their own endpoint and token there.
 
 ```
-/login  →  Sign in with an account  →  OmniRoute • not configured
+/login  →  Sign in with an API key  →  OmniRoute • not configured
              │
              ├─ OmniRoute endpoint
              │    → Local gateway — http://localhost:20128
@@ -38,7 +39,7 @@ pi install /path/to/pi-omniroute-provider
 Inside pi:
 
 1. `/login`
-2. **Sign in with an account**
+2. **Sign in with an API key**
 3. **OmniRoute**
 4. **Endpoint** — pick the local gateway (`http://localhost:20128`) or
    *Remote / custom endpoint* and type yours: `10.0.0.5:20128`,
@@ -74,7 +75,7 @@ All under the pi agent directory (`~/.pi/agent`, or `$PI_CODING_AGENT_DIR`):
 | File | Content | Mode |
 |---|---|---|
 | `omniroute.json` | `{ "baseUrl": "…" }` | `0600` |
-| `auth.json` | `omniroute: { type: "oauth", access, refresh, expires, baseUrl }` — pi's own store | `0600` |
+| `auth.json` | `omniroute: { type: "api_key", key, env: { OMNIROUTE_BASE_URL } }` — pi's own store | `0600` |
 | `models.json` | `providers.omniroute` with the discovered catalog | `0644` |
 
 **The token is never written to `models.json`.** That file only holds the model
@@ -83,11 +84,11 @@ credentials.
 
 ## How it works
 
-1. Registers `pi.registerProvider("omniroute", { baseUrl, api: "openai-completions", authHeader: true, models })`.
-2. Provides an `oauth` login method — that is what makes `OmniRoute` appear in `/login`
-   and gives it the endpoint + token prompts.
-3. `refreshModels` performs live discovery from `/v1/models` during pi's catalog refresh.
-4. The discovered catalog is persisted to `models.json`, so the provider and its models
+1. Registers a native pi provider (`createProvider`) with `auth.apiKey`, which is what
+   lists `OmniRoute` under **Sign in with an API key** and gives it the endpoint +
+   token prompts.
+2. `fetchModels` performs live discovery from `/v1/models` during pi's catalog refresh.
+3. The discovered catalog is persisted to `models.json`, so the provider and its models
    exist on the next start, **offline**, and in headless runs (`pi --list-models`, `pi -p`)
    where pi does not refresh catalogs over the network.
 
