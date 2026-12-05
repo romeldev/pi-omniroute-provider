@@ -1,0 +1,32 @@
+{
+  "name": "pi-omniroute-provider",
+  "version": "0.1.0",
+  "description": "OmniRoute provider for pi. Shared, secret-free package: each developer enters their own gateway URL and API token.",
+  "type": "module",
+  "license": "MIT",
+  "files": [
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "pi": {
+    "extensions": [
+      "./src/index.ts"
+    ]
+  },
+  "keywords": [
+    "pi-package",
+    "pi-coding-agent",
+    "omniroute",
+    "openai-compatible",
+    "model-router"
+  ],
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": ">=0.60.0"
+  },
+  "peerDependenciesMeta": {
+    "@earendil-works/pi-coding-agent": {
+      "optional": true
+    }
+  }
+}
