@@ -1,6 +1,6 @@
 {
   "name": "pi-omniroute-provider",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "OmniRoute provider for pi as an API-key provider: /login asks for the gateway endpoint and the developer's own token.",
   "type": "module",
   "license": "MIT",

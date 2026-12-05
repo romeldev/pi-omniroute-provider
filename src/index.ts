@@ -226,6 +226,9 @@ function toModelDefinitions(baseUrl: string, models: CatalogModel[]) {
 	return models.map((model) => ({
 		type: "chat" as const,
 		api: "openai-completions" as const,
+		// Native providers must stamp the provider id on every model: pi's model
+		// selector sorts rows by `model.provider`, and an undefined one crashes it.
+		provider: PROVIDER_ID,
 		baseUrl,
 		id: model.id,
 		name: model.name,
